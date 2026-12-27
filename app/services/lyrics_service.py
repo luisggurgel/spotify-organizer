@@ -43,17 +43,29 @@ class LyricsService:
         if self._owns_client:
             await self.client.aclose()
 
-    def _extract_lrclib_text(self, payload: dict) -> LyricsLookupResult:
+    @staticmethod
+    def _decode_json(resp: httpx.Response) -> tuple[object, bool]:
+        """Returns (payload, malformed). A 200 that is not JSON (CDN
+        challenge page, truncated body) is malformed, not a crash: the
+        caller falls through to the next provider and marks the lookup
+        transient so the track is retried instead of cached as no-lyrics."""
+        try:
+            return resp.json(), False
+        except ValueError:
+            return None, True
+
+    def _extract_lrclib_text(self, payload: object) -> LyricsLookupResult:
+        if not isinstance(payload, dict):
+            return LyricsLookupResult(lyrics=None)
         if payload.get("instrumental") is True:
             return LyricsLookupResult(lyrics=None, is_instrumental=True, provider="lrclib")
 
-        plain = (payload.get("plainLyrics") or "").strip()
-        if plain:
-            return LyricsLookupResult(lyrics=strip_lyrics_noise(plain) or None, provider="lrclib")
-
-        synced = (payload.get("syncedLyrics") or "").strip()
-        if synced:
-            return LyricsLookupResult(lyrics=strip_lyrics_noise(synced) or None, provider="lrclib")
+        for field in ("plainLyrics", "syncedLyrics"):
+            text = payload.get(field)
+            if isinstance(text, str) and text.strip():
+                return LyricsLookupResult(
+                    lyrics=strip_lyrics_noise(text.strip()) or None, provider="lrclib"
+                )
 
         return LyricsLookupResult(lyrics=None)
 
@@ -63,16 +75,22 @@ class LyricsService:
         """Returns (response, had_transient_error)."""
         had_transient = False
         for attempt in range(retries):
-            async with sem:
-                try:
+            try:
+                async with sem:
                     resp = await self.client.get(url, params=params)
-                except httpx.HTTPError:
-                    had_transient = True
+            except httpx.HTTPError:
+                had_transient = True
+                if attempt < retries - 1:
+                    # Sleep OUTSIDE the semaphore: backoff must not block
+                    # other tracks from using the provider meanwhile.
                     await asyncio.sleep(1.0 + attempt)
                     continue
+                return None, True
 
             if resp.status_code == 429:
                 had_transient = True
+                if attempt >= retries - 1:
+                    return None, True
                 wait = parse_retry_after(resp.headers.get("Retry-After"), default=3.0)
                 await asyncio.sleep(wait)
                 continue
@@ -102,7 +120,9 @@ class LyricsService:
 
         resp, err1 = await self._get_with_retry(f"{self.LRCLIB_BASE}/get", self.lrclib_sem, params)
         if resp and resp.status_code == 200:
-            res = self._extract_lrclib_text(resp.json())
+            payload, malformed = self._decode_json(resp)
+            err1 = err1 or malformed or not isinstance(payload, dict)
+            res = self._extract_lrclib_text(payload)
             if res.is_instrumental or res.lyrics:
                 return res
 
@@ -113,7 +133,9 @@ class LyricsService:
             {"track_name": normalized_title, "artist_name": track.primary_artist},
         )
         if s_resp and s_resp.status_code == 200:
-            res = self._pick_lrclib_candidate(s_resp.json(), track)
+            payload, malformed = self._decode_json(s_resp)
+            err2 = err2 or malformed or not isinstance(payload, list)
+            res = self._pick_lrclib_candidate(payload, track)
             if res:
                 return res
 
@@ -124,23 +146,40 @@ class LyricsService:
             {"q": f"{track.primary_artist} {normalized_title}"},
         )
         if q_resp and q_resp.status_code == 200:
-            res = self._pick_lrclib_candidate(q_resp.json(), track, require_title_match=True)
+            payload, malformed = self._decode_json(q_resp)
+            err3 = err3 or malformed or not isinstance(payload, list)
+            res = self._pick_lrclib_candidate(payload, track)
             if res:
                 return res
 
         return LyricsLookupResult(lyrics=None, transient_error=(err1 or err2 or err3))
 
     def _pick_lrclib_candidate(
-        self, candidates: object, track: TrackInfo, require_title_match: bool = False
+        self, candidates: object, track: TrackInfo
     ) -> LyricsLookupResult | None:
         if not isinstance(candidates, list):
             return None
+        track_duration_sec = track.duration_ms / 1000 if track.duration_ms else None
         for item in candidates[:6]:
-            cand_artist = item.get("artistName") or ""
-            cand_title = item.get("trackName") or ""
+            if not isinstance(item, dict):
+                continue
+            cand_artist = item.get("artistName")
+            cand_title = item.get("trackName")
+            if not isinstance(cand_artist, str) or not isinstance(cand_title, str):
+                continue
             if not artists_match(track.primary_artist, cand_artist):
                 continue
-            if require_title_match and not titles_match(track.name, cand_title):
+            # Title must match even in structured search: same artist is not
+            # enough — a wrong song's lyrics poison the classification.
+            if not titles_match(track.name, cand_title):
+                continue
+            cand_duration = item.get("duration")
+            if (
+                track_duration_sec
+                and isinstance(cand_duration, (int, float))
+                and cand_duration > 0
+                and abs(cand_duration - track_duration_sec) > 15
+            ):
                 continue
             res = self._extract_lrclib_text(item)
             if res.is_instrumental or res.lyrics:
@@ -153,10 +192,10 @@ class LyricsService:
         url = f"{self.LYRICS_OVH_BASE}/{quote(artist, safe='')}/{quote(normalized_title, safe='')}"
         resp, err = await self._get_with_retry(url, self.ovh_sem, retries=2)
         if resp and resp.status_code == 200:
-            try:
-                text = (resp.json().get("lyrics") or "").strip()
-            except ValueError:
-                text = ""
+            payload, malformed = self._decode_json(resp)
+            err = err or malformed or not isinstance(payload, dict)
+            raw = payload.get("lyrics") if isinstance(payload, dict) else None
+            text = raw.strip() if isinstance(raw, str) else ""
             if text:
                 cleaned = strip_lyrics_noise(text)
                 if cleaned:
@@ -180,19 +219,18 @@ class LyricsService:
             retries=2,
         )
         if resp and resp.status_code == 200:
-            try:
-                data = resp.json()
-            except ValueError:
-                data = {}
-            if data.get("type") in {"exact", "aprox"}:
-                mus = data.get("mus") or []
-                if mus and isinstance(mus, list):
-                    text = (mus[0].get("text") or "").strip()
-                    if text:
-                        return LyricsLookupResult(
-                            lyrics=strip_lyrics_noise(text) or None,
-                            provider="vagalume",
-                        )
+            data, malformed = self._decode_json(resp)
+            err = err or malformed or not isinstance(data, dict)
+            if isinstance(data, dict) and data.get("type") in {"exact", "aprox"}:
+                mus = data.get("mus")
+                first = mus[0] if isinstance(mus, list) and mus else None
+                raw = first.get("text") if isinstance(first, dict) else None
+                text = raw.strip() if isinstance(raw, str) else ""
+                if text:
+                    return LyricsLookupResult(
+                        lyrics=strip_lyrics_noise(text) or None,
+                        provider="vagalume",
+                    )
         return LyricsLookupResult(lyrics=None, transient_error=err)
 
     async def fetch_lyrics(self, track: TrackInfo) -> LyricsLookupResult:

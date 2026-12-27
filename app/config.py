@@ -1,4 +1,6 @@
 from functools import lru_cache
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +18,13 @@ class Settings(BaseSettings):
         "playlist-modify-private"
     )
 
+    # Hard bound on pages followed per paginated Spotify listing
+    # (liked tracks / playlists, 50 items per page): the default covers
+    # 100,000 items, far beyond a legitimate library, while stopping an
+    # endless chain of ever-new ``next`` links from looping forever.
+    # Raise it only for a library genuinely larger than that.
+    spotify_max_pagination_pages: int = Field(default=2000, gt=0)
+
     database_path: str = "spotify_organizer.db"
 
     language_confidence_threshold: float = 0.70
@@ -26,6 +35,7 @@ class Settings(BaseSettings):
     min_unique_words: int = 7
 
     lrclib_user_agent: str = "SpotifyOrganizer/1.1.0 (contact@example.com)"
+    classify_max_concurrency: int = 8
     lrclib_max_concurrency: int = 3
     lyrics_ovh_max_concurrency: int = 3
     vagalume_api_key: str = ""

@@ -95,22 +95,39 @@ def titles_match(expected: str, candidate: str) -> bool:
 
 
 def detect_script_language(text: str, isrc: str | None = None) -> str | None:
-    if _HIRAGANA_KATAKANA_RE.search(text):
+    """Detect a non-Latin script only when it is really present in the text.
+
+    A single stray character (e.g. one kanji in an English title) must not
+    decide the language: the script needs at least 3 characters — or to be
+    the whole text, for very short titles — and at least 35% of all letters.
+    Mixed lyrics below that fall through to the NLP detector instead of
+    being forced into the script's language.
+    """
+    letters = sum(1 for ch in text if ch.isalpha())
+    if not letters:
+        return None
+
+    kana = len(_HIRAGANA_KATAKANA_RE.findall(text))
+    cjk = len(_CJK_RE.findall(text))
+    counts = {
+        # Japanese mixes kana + kanji; count them together when kana exists.
+        "ja": kana + cjk if kana else 0,
+        "ko": len(_HANGUL_RE.findall(text)),
+        "ru": len(_CYRILLIC_RE.findall(text)),
+        "ar": len(_ARABIC_RE.findall(text)),
+        "hi": len(_DEVANAGARI_RE.findall(text)),
+        "zh": cjk if not kana else 0,
+    }
+    lang, count = max(counts.items(), key=lambda item: item[1])
+    if not count:
+        return None
+    if count < 3 and count != letters:
+        return None
+    if count / letters < 0.35:
+        return None
+    if lang == "zh" and (isrc or "")[:2].upper() == "JP":
         return "ja"
-    if _HANGUL_RE.search(text):
-        return "ko"
-    if _CYRILLIC_RE.search(text):
-        return "ru"
-    if _ARABIC_RE.search(text):
-        return "ar"
-    if _DEVANAGARI_RE.search(text):
-        return "hi"
-    if _CJK_RE.search(text):
-        cc = (isrc or "")[:2].upper()
-        if cc == "JP":
-            return "ja"
-        return "zh"
-    return None
+    return lang
 
 
 def has_pt_exclusive_diacritics(text: str) -> bool:

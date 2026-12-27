@@ -50,20 +50,24 @@ _LINGUA_TO_ISO = {
     Language.CHINESE: "zh",
 }
 
+# Only unambiguous countries corroborate a language. Multilingual countries
+# (CA, CH, BE, ...) are deliberately absent: a Canadian ISRC used to
+# "corroborate" both English and French, which corroborates nothing.
 _ISRC_LANGUAGE_MAP = {
     "pt": {"BR", "PT", "AO", "MZ"},
-    "en": {"US", "GB", "UK", "AU", "CA", "NZ", "IE", "ZA"},
+    "en": {"US", "GB", "UK", "AU", "NZ", "IE"},
     "es": {"ES", "MX", "AR", "CO", "CL", "PE", "VE", "UY", "PR", "DO", "EC", "BO", "PY", "GT", "CR"},
-    "fr": {"FR", "BE", "CH", "CA"},
+    "fr": {"FR"},
     "it": {"IT"},
-    "de": {"DE", "AT", "CH"},
+    "de": {"DE", "AT"},
     "ja": {"JP"},
     "ko": {"KR"},
-    "ru": {"RU", "UA", "BY", "KZ"},
-    "nl": {"NL", "BE"},
+    "ru": {"RU", "BY"},
+    "nl": {"NL"},
     "sv": {"SE"},
     "pl": {"PL"},
     "tr": {"TR"},
+    "ar": {"EG", "SA", "MA", "DZ", "TN", "AE", "QA", "KW", "IQ", "JO", "LB", "PS", "SD", "YE", "OM", "BH", "LY"},
     "hi": {"IN"},
     "zh": {"CN", "TW", "HK"},
 }
